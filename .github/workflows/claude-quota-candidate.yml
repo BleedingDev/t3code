@@ -1,0 +1,53 @@
+name: Claude quota recovery macOS candidate
+on:
+  push:
+    branches: [ci/claude-quota-candidate]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      VERSION: 0.1.16-nightly.20261209.5980+pool.b8689402
+      T3CODE_TELEMETRY_CHANNEL: dev
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
+      - name: Check orchestration and bundle CLI
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = arm64
+          vp run --filter t3 typecheck
+          vp run --filter t3 test src/orchestration-v2/{Adapters/ClaudeAdapterV2,ProviderEventIngestor,ProviderTurnStartService,runtimeLayer}.test.ts -t 'pool|takes a hub|lost pinned|gateway|scheduled usage-limit continuation'
+          cp .env.example .env
+          node scripts/update-release-package-versions.ts "$VERSION"
+          vp run --filter t3 build
+          node scripts/apply-web-brand-assets.ts nightly apps/server/dist/client
+          node apps/server/scripts/cli.ts build-exe --verbose
+      - name: Assemble and smoke-test the runtime archive
+        run: |
+          set -euxo pipefail
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/darwin-arm64"
+          cp native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor "$RUNNER_TEMP/cli-resource-monitor/darwin-arm64/"
+          node scripts/build-cli-archive.ts --platform mac --arch arm64 --version "$VERSION" --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive release-cli/*.tar.gz --expect-version "$VERSION"
+          git rev-parse HEAD^ > release-cli/SOURCE_SHA
+          (cd release-cli && shasum -a 256 ./*.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: claude-quota-t3-macos-arm64
+          path: release-cli/*
+          if-no-files-found: error
+          retention-days: 7
